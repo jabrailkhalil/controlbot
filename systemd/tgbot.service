@@ -1,0 +1,22 @@
+﻿[Unit]
+Description=Telegram admin bot (restricted)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tgbot
+Group=tgbot
+WorkingDirectory=/opt/tgbot/telegram-shell-bot
+EnvironmentFile=/etc/tgbot.env
+ExecStart=/opt/tgbot/telegram-shell-bot/.venv/bin/python /opt/tgbot/telegram-shell-bot/bot.py
+Restart=always
+RestartSec=5
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/tgbot/telegram-shell-bot/upload
+
+[Install]
+WantedBy=multi-user.target
+

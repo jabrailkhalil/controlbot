@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.log
+*.tmp
+.env
+tgbot.env
+upload/
+*.bak
+*.backup
+*.zip
+*.tar
+*.tar.gz
+*.key
+*.pem
+*.crt
+*.json
+!package.json

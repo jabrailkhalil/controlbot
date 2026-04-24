@@ -1,0 +1,143 @@
+﻿#!/usr/bin/env python3
+import json
+import os
+import re
+import subprocess
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tgbot_env import load_env
+from zoneinfo import ZoneInfo
+
+load_env()
+
+XRAY_BIN = '/usr/local/bin/xray'
+CFG_PATH = Path('/usr/local/etc/xray/config.json')
+STATE_PATH = Path('/var/lib/xray/user_traffic_state.json')
+SERVER = os.environ.get('XRAY_API_SERVER', '127.0.0.1:10085')
+TZ = ZoneInfo('Europe/Moscow')
+STATE_VERSION = 2
+PRE = '__PRE__\n'
+OLD_TO_NEW = {}
+DISPLAY_ALIASES = {}
+
+
+def normalize_user(user: str) -> str:
+    return OLD_TO_NEW.get(user, user)
+
+
+def display_name(user: str) -> str:
+    user = normalize_user(user)
+    if user in DISPLAY_ALIASES:
+        return DISPLAY_ALIASES[user]
+    if user.startswith('tcp-profile-'):
+        rest = user[len('tcp-profile-'):]
+        m = re.match(r'^\d+-(.+)$', rest)
+        if m:
+            return m.group(1)
+        return rest
+    return user
+
+
+def sort_key(name: str):
+    m = re.match(r'^(.*?)-(\d+)$', name)
+    if m:
+        return (m.group(1), int(m.group(2)))
+    return (name, 0)
+
+
+def human_cell(n: int) -> str:
+    if n < 1024:
+        return f'{n}B'
+    units = ['K', 'M', 'G', 'T']
+    v = float(n)
+    for unit in units:
+        v /= 1024.0
+        if v < 1024.0 or unit == units[-1]:
+            return f'{v:.1f}{unit}'
+    return f'{n}B'
+
+
+def load_state():
+    if not STATE_PATH.exists():
+        return {'version': STATE_VERSION, 'users': {}}
+    data = json.loads(STATE_PATH.read_text(encoding='utf-8'))
+    if data.get('version') != STATE_VERSION:
+        return {'version': STATE_VERSION, 'users': {}}
+    users = {}
+    for k, v in data.get('users', {}).items():
+        users[normalize_user(k)] = v
+    data['users'] = users
+    return data
+
+
+def query_raw_stats():
+    proc = subprocess.run([XRAY_BIN, 'api', 'statsquery', f'--server={SERVER}', '-pattern', 'user>>>'], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return {}
+    data = json.loads(proc.stdout or '{}')
+    raw = {}
+    for item in data.get('stat', []):
+        parts = item.get('name', '').split('>>>')
+        if len(parts) < 4 or parts[0] != 'user':
+            continue
+        user = normalize_user(parts[1])
+        direction = parts[3]
+        raw.setdefault(user, {'uplink': 0, 'downlink': 0})
+        if direction in ('uplink', 'downlink'):
+            raw[user][direction] = int(item.get('value', 0))
+    return raw
+
+
+def effective_totals(state_user, raw_user):
+    if not state_user:
+        return 0, 0
+    raw_user = raw_user or {'uplink': 0, 'downlink': 0}
+    def calc(direction):
+        total = int(state_user.get(f'total_{direction}', 0))
+        last_raw = int(state_user.get(f'last_raw_{direction}', 0))
+        cur = int(raw_user.get(direction, 0))
+        delta = cur - last_raw if cur >= last_raw else cur
+        return total + max(delta, 0)
+    return calc('uplink'), calc('downlink')
+
+
+def load_last_seen():
+    proc = subprocess.run(['journalctl', '-u', 'xray', '--since', '7 days ago', '--no-pager', '-o', 'cat'], capture_output=True, text=True, check=False)
+    last = {}
+    pat = re.compile(r'^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}).* email: (\S+)$')
+    for line in proc.stdout.splitlines():
+        m = pat.search(line.strip())
+        if not m:
+            continue
+        ts = datetime.strptime(m.group(1), '%Y/%m/%d %H:%M:%S').replace(tzinfo=timezone.utc).astimezone(TZ)
+        user = normalize_user(m.group(2))
+        last[user] = ts
+    return last
+
+
+def main():
+    now = datetime.now(TZ)
+    state = load_state()
+    raw = query_raw_stats()
+    last_seen = load_last_seen()
+    rows = []
+    for user, seen in last_seen.items():
+        if now - seen <= timedelta(minutes=5):
+            up, down = effective_totals(state.get('users', {}).get(user), raw.get(user))
+            rows.append((display_name(user), seen, up + down))
+    rows.sort(key=lambda x: sort_key(x[0]))
+    lines = ['active <=5m', '']
+    if not rows:
+        lines.append('none')
+    else:
+        header = '{:<10} {:>7} {:>5}'.format('name', 'sum', 'last')
+        lines.append(header)
+        lines.append('-' * len(header))
+        for name, seen, total in rows:
+            lines.append('{:<10} {:>7} {:>5}'.format(name, human_cell(total), seen.strftime('%H:%M')))
+    print(PRE + '\n'.join(lines))
+
+if __name__ == '__main__':
+    main()
+
+
